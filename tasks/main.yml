@@ -1,0 +1,76 @@
+---
+- name: Require an explicitly targeted single host and disk
+  ansible.builtin.assert:
+    that:
+      - ansible_play_hosts_all | length == 1
+      - ansible_connection | default('ssh') in ['ssh', 'smart']
+      - ansible_port | default(22) | int == 22
+      - openwrt_disk is match('^/dev/[a-zA-Z0-9]+$')
+      - openwrt_interface is match('^[a-zA-Z0-9_.-]+$')
+      - openwrt_wan_device is match('^[a-zA-Z0-9_.-]+$')
+      - openwrt_wan in ['static', 'dhcp']
+      - openwrt_release is match('^[0-9]+\.[0-9]+\.[0-9]+$')
+      - openwrt_identity_file is match('^/')
+      - openwrt_public_key_file is match('^/')
+    fail_msg: Specify one host, its disk, network and local SSH key files. This play erases the entire selected disk.
+
+- name: Require explicit IPv4 and disk confirmation for installation
+  ansible.builtin.assert:
+    that:
+      - openwrt_confirm == _openwrt_ipv4 ~ ':' ~ openwrt_disk
+    fail_msg: 'Pass -e openwrt_confirm={{ _openwrt_ipv4 }}:{{ openwrt_disk }} only after verifying the target disk.'
+  when: not ansible_check_mode
+  vars:
+    _openwrt_ipv4: '{{ openwrt_address.split("/")[0] }}'
+
+- name: Validate IPv4 configuration on the controller
+  ansible.builtin.command:
+    argv: ['{{ ansible_playbook_python }}', '-c', '{{ lookup("ansible.builtin.file", role_path ~ "/files/validate.py") }}']
+    stdin: '{{ [hostvars[inventory_hostname].ansible_host | default(inventory_hostname), openwrt_address, openwrt_gateway, openwrt_dns, openwrt_admin_cidr, openwrt_wan] | to_json }}'
+  delegate_to: localhost
+  become: false
+  check_mode: false
+  changed_when: false
+  register: _openwrt_netmask
+
+- name: Validate local SSH key files
+  ansible.builtin.command:
+    argv: [ssh-keygen, -l, -f, '{{ openwrt_public_key_file }}']
+  delegate_to: localhost
+  become: false
+  check_mode: false
+  changed_when: false
+
+- name: Gather source OS facts
+  ansible.builtin.setup:
+    gather_subset: ['!all', 'min', hardware]
+
+- name: Require Debian or Ubuntu on x86_64 with at least 1 GiB nominal RAM
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.distribution in ['Debian', 'Ubuntu']
+      - ansible_facts.architecture == 'x86_64'
+      - ansible_facts.memtotal_mb >= 900
+
+- name: Check boot mode, disk and source interface before altering the server
+  ansible.builtin.shell: |
+    set -eu
+    test "$(lsblk -dnro TYPE "$TARGET_DISK")" = disk
+    test "$(cat /proc/sys/kernel/kexec_load_disabled)" = 0
+    test -s "/boot/vmlinuz-$(uname -r)"
+    test -d "/lib/modules/$(uname -r)"
+    ip -o -4 addr show dev "$SOURCE_INTERFACE" | awk -v addr="$RESCUE_ADDRESS" '$4 == addr {ok=1} END {exit !ok}'
+    cat "/sys/class/net/$SOURCE_INTERFACE/address"
+    if test -d /sys/firmware/efi; then echo uefi; else echo bios; fi
+  environment:
+    TARGET_DISK: '{{ openwrt_disk }}'
+    SOURCE_INTERFACE: '{{ openwrt_interface }}'
+    RESCUE_ADDRESS: '{{ openwrt_address }}'
+  check_mode: false
+  changed_when: false
+  register: _openwrt_source
+
+- name: Install using the RAM rescue environment
+  ansible.builtin.include_tasks: install.yml
+  when: not ansible_check_mode
+  tags: [openwrt]

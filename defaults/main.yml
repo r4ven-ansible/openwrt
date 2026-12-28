@@ -1,0 +1,15 @@
+---
+openwrt_release: '25.12.6'
+openwrt_disk: ''
+# Must equal <SSH IPv4>:<disk>, e.g. 203.0.113.10:/dev/vda.
+openwrt_confirm: ''
+openwrt_interface: ''
+openwrt_address: ''  # IPv4/prefix for rescue and static WAN
+openwrt_gateway: ''
+openwrt_dns: []
+openwrt_admin_cidr: ''
+openwrt_wan: static
+openwrt_wan_device: eth0
+openwrt_identity_file: ''
+openwrt_public_key_file: ''
+openwrt_ssh_timeout: 240

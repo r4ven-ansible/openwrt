@@ -1,0 +1,207 @@
+---
+- name: Install rescue build dependencies
+  ansible.builtin.apt:
+    name:
+      - busybox-static
+      - dropbear-bin
+      - kmod
+      - iproute2
+      - curl
+      - parted
+      - gdisk
+      - util-linux
+      - e2fsprogs
+      - gzip
+      - cpio
+      - zstd
+      - xz-utils
+      - ca-certificates
+      - kexec-tools
+    update_cache: true
+    cache_valid_time: 3600
+    install_recommends: false
+
+- name: Create a private source staging directory
+  ansible.builtin.tempfile:
+    state: directory
+    path: /root
+    prefix: openwrt-install.
+  register: _openwrt_stage
+
+- name: Stage and load rescue before switching kernels
+  block:
+    - name: Copy the public key and rescue builder to source OS
+      ansible.builtin.copy:
+        src: '{{ item.src }}'
+        dest: '{{ _openwrt_stage.path }}/{{ item.dest }}'
+        mode: '0600'
+      loop:
+        - {src: '{{ openwrt_public_key_file }}', dest: authorized_keys}
+        - {src: rescue_builder.sh, dest: builder.sh}
+
+    - name: Build rescue initramfs from the running kernel
+      ansible.builtin.command:
+        argv: [bash, '{{ _openwrt_stage.path }}/builder.sh', '{{ _openwrt_stage.path }}']
+
+    - name: Read the rescue SSH public host key over the source connection
+      ansible.builtin.command:
+        argv: [dropbearkey, '-y', '-f', '{{ _openwrt_stage.path }}/root/etc/dropbear/dropbear_ed25519_host_key']
+      register: _openwrt_rescue_key
+      changed_when: false
+
+    - name: Create controller directory for pinned SSH host keys
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: openwrt-install-
+      register: _openwrt_keys
+      delegate_to: localhost
+      become: false
+
+    - name: Report where the pinned host keys are stored
+      ansible.builtin.debug:
+        msg: 'Controller SSH host keys: {{ _openwrt_keys.path }}'
+
+    - name: Download the OpenWrt image and checksums on the controller before kexec
+      ansible.builtin.get_url:
+        url: 'https://downloads.openwrt.org/releases/{{ openwrt_release }}/targets/x86/64/{{ item }}'
+        dest: '{{ _openwrt_keys.path }}/{{ item }}'
+        mode: '0600'
+        timeout: 60
+      vars:
+        _openwrt_image: >-
+          openwrt-{{ openwrt_release }}-x86-64-generic-ext4-combined{{ '-efi' if _openwrt_source.stdout_lines[1] == 'uefi' else '' }}.img.gz
+      loop: ['{{ _openwrt_image }}', sha256sums]
+      delegate_to: localhost
+      become: false
+
+    - name: Pin rescue SSH host key on the controller
+      ansible.builtin.copy:
+        content: '{{ openwrt_address.split("/")[0] }} {{ _openwrt_rescue_key.stdout_lines | select("match", "^ssh-ed25519 ") | first }}{{ "\n" }}'
+        dest: '{{ _openwrt_keys.path }}/rescue'
+        mode: '0600'
+      delegate_to: localhost
+      become: false
+
+    - name: Load the rescue kernel and initramfs into memory
+      ansible.builtin.command:
+        argv:
+          - kexec
+          - '-l'
+          - '{{ _openwrt_stage.path }}/vmlinuz'
+          - '--initrd={{ _openwrt_stage.path }}/rescue.cpio.gz'
+          - >-
+            --append=console=tty0 console=ttyS0,115200n8 rdinit=/init
+            rescue_ip={{ openwrt_address }} rescue_gateway={{ openwrt_gateway }}
+            rescue_mac={{ _openwrt_source.stdout_lines[0] }} rescue_dns={{ openwrt_dns | join(',') }}
+  always:
+    - name: Remove source staging files (kexec keeps its own copy in RAM)
+      ansible.builtin.file:
+        path: '{{ _openwrt_stage.path }}'
+        state: absent
+
+- name: Schedule the RAM rescue switch after Ansible receives the result
+  # Avoid a Python module transfer during the SSH handoff. The next probe
+  # independently verifies the pinned rescue key and its readiness marker.
+  ansible.builtin.raw: systemd-run --on-active=10s /usr/bin/systemctl --no-block kexec
+  register: _openwrt_switch
+  failed_when: (_openwrt_switch.rc | default(1)) not in [0, 255]
+  ignore_unreachable: true
+
+- name: Build isolated SSH arguments for the two boot stages
+  ansible.builtin.set_fact:
+    _openwrt_ssh:
+      - ssh
+      - '-F'
+      - /dev/null
+      - '-oBatchMode=yes'
+      - '-oStrictHostKeyChecking=yes'
+      - '-oGlobalKnownHostsFile=/dev/null'
+      - '-oIdentitiesOnly=yes'
+      - '-oConnectTimeout=5'
+      - '-oServerAliveInterval=10'
+      - '-oServerAliveCountMax=3'
+      - '-i'
+      - '{{ openwrt_identity_file }}'
+
+- name: Wait for authenticated SSH in RAM rescue
+  ansible.builtin.command:
+    argv: '{{ ["timeout", "5s"] + _openwrt_ssh + ["-oUserKnownHostsFile=" ~ _openwrt_keys.path ~ "/rescue", "root@" ~ openwrt_address.split("/")[0], "test -f /run/openwrt-ram-rescue"] }}'
+  delegate_to: localhost
+  become: false
+  register: _openwrt_wait_rescue
+  changed_when: false
+  until: _openwrt_wait_rescue.rc == 0
+  retries: '{{ [1, (openwrt_ssh_timeout | int // 10)] | max }}'
+  delay: 5
+
+- name: Transfer the downloaded payload into authenticated RAM rescue
+  ansible.builtin.shell: |
+    set -o pipefail
+    tar -C {{ _openwrt_keys.path | quote }} -cf - {{ _openwrt_image | quote }} sha256sums |
+      {{ _openwrt_ssh | map('quote') | join(' ') }} \
+      {{ ('-oUserKnownHostsFile=' ~ _openwrt_keys.path ~ '/rescue') | quote }} \
+      {{ ('root@' ~ openwrt_address.split('/')[0]) | quote }} \
+      'test -f /run/openwrt-ram-rescue && umask 077 && mkdir /tmp/openwrt-payload && /bin/busybox tar -xf - -C /tmp/openwrt-payload'
+  args:
+    executable: /bin/bash
+  vars:
+    _openwrt_image: >-
+      openwrt-{{ openwrt_release }}-x86-64-generic-ext4-combined{{ '-efi' if _openwrt_source.stdout_lines[1] == 'uefi' else '' }}.img.gz
+  delegate_to: localhost
+  become: false
+
+- name: Write and configure OpenWrt from RAM rescue
+  ansible.builtin.command:
+    argv: '{{ _openwrt_ssh + ["-oUserKnownHostsFile=" ~ _openwrt_keys.path ~ "/rescue", "root@" ~ openwrt_address.split("/")[0], _openwrt_remote | map("quote") | join(" ")] }}'
+    stdin: '{{ lookup("ansible.builtin.file", role_path ~ "/files/install.sh") }}'
+  vars:
+    _openwrt_remote:
+      - /bin/bash
+      - '-s'
+      - '--'
+      - '{{ openwrt_disk }}'
+      - '{{ _openwrt_source.stdout_lines[1] }}'
+      - '{{ openwrt_release }}'
+      - '{{ openwrt_wan }}'
+      - '{{ openwrt_wan_device }}'
+      - '{{ openwrt_address.split("/")[0] }}'
+      - '{{ _openwrt_netmask.stdout }}'
+      - '{{ openwrt_gateway }}'
+      - '{{ openwrt_dns | join(",") }}'
+      - '{{ openwrt_admin_cidr }}'
+  delegate_to: localhost
+  become: false
+  register: _openwrt_result
+
+- name: Pin the new OpenWrt SSH host key before reboot
+  ansible.builtin.copy:
+    content: '{{ openwrt_address.split("/")[0] }} {{ _openwrt_result.stdout_lines | select("match", "^ssh-ed25519 ") | first }}{{ "\n" }}'
+    dest: '{{ _openwrt_keys.path }}/openwrt'
+    mode: '0600'
+  delegate_to: localhost
+  become: false
+
+- name: Reboot from rescue into OpenWrt
+  ansible.builtin.command:
+    argv: '{{ _openwrt_ssh + ["-oUserKnownHostsFile=" ~ _openwrt_keys.path ~ "/rescue", "root@" ~ openwrt_address.split("/")[0], "sync && (sleep 2; /bin/busybox reboot -f) </dev/null >/dev/null 2>&1 &"] }}'
+  delegate_to: localhost
+  become: false
+
+- name: Verify the new OpenWrt release over pinned SSH
+  ansible.builtin.command:
+    argv: '{{ _openwrt_ssh + ["-oUserKnownHostsFile=" ~ _openwrt_keys.path ~ "/openwrt", "root@" ~ openwrt_address.split("/")[0], "cat /etc/openwrt_release"] }}'
+  delegate_to: localhost
+  become: false
+  register: _openwrt_final
+  changed_when: false
+  until:
+    - _openwrt_final.rc == 0
+    - "\"DISTRIB_ID='OpenWrt'\" in _openwrt_final.stdout"
+    - >-
+      ("DISTRIB_RELEASE='" ~ openwrt_release ~ "'") in _openwrt_final.stdout_lines
+  retries: '{{ [1, (openwrt_ssh_timeout | int // 5)] | max }}'
+  delay: 5
+
+- name: Report installed release
+  ansible.builtin.debug:
+    msg: '{{ _openwrt_final.stdout_lines }}'
