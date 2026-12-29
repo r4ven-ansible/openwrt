@@ -202,6 +202,9 @@
   retries: '{{ [1, (openwrt_ssh_timeout | int // 5)] | max }}'
   delay: 5
 
+- name: Update persistent host keys after authenticated OpenWrt verification
+  ansible.builtin.include_tasks: known_hosts.yml
+
 - name: Report installed release
   ansible.builtin.debug:
     msg: '{{ _openwrt_final.stdout_lines }}'

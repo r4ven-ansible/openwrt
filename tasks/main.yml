@@ -12,6 +12,7 @@
       - openwrt_release is match('^[0-9]+\.[0-9]+\.[0-9]+$')
       - openwrt_identity_file is match('^/')
       - openwrt_public_key_file is match('^/')
+      - openwrt_known_hosts_file is match('^/')
     fail_msg: Specify one host, its disk, network and local SSH key files. This play erases the entire selected disk.
 
 - name: Require explicit IPv4 and disk confirmation for installation

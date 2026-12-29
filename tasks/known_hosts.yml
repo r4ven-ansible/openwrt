@@ -1,0 +1,37 @@
+---
+- name: Persist the verified OpenWrt host key on the controller
+  delegate_to: localhost
+  become: false
+  vars:
+    _openwrt_known_hosts_names: >-
+      {{ [openwrt_address.split('/')[0],
+          hostvars[inventory_hostname].ansible_host | default(inventory_hostname)]
+         | map('lower') | unique | list }}
+  block:
+    - name: Ensure the controller host key directory exists
+      ansible.builtin.file:
+        path: '{{ openwrt_known_hosts_file | dirname }}'
+        state: directory
+        mode: '0700'
+
+    # Remove every old key type, not just Ed25519: the source OS is gone.
+    - name: Remove obsolete source OS host keys
+      ansible.builtin.known_hosts:
+        path: '{{ openwrt_known_hosts_file }}'
+        name: '{{ item }}'
+        state: absent
+      loop: '{{ _openwrt_known_hosts_names }}'
+
+    - name: Save the authenticated OpenWrt host key
+      ansible.builtin.known_hosts:
+        path: '{{ openwrt_known_hosts_file }}'
+        name: '{{ item }}'
+        key: '{{ item }} {{ _openwrt_result.stdout_lines | select("match", "^ssh-ed25519 ") | first }}'
+        hash_host: true
+        state: present
+      loop: '{{ _openwrt_known_hosts_names }}'
+
+    - name: Restrict controller host key file permissions
+      ansible.builtin.file:
+        path: '{{ openwrt_known_hosts_file }}'
+        mode: '0600'

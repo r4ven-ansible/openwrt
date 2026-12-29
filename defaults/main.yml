@@ -13,3 +13,5 @@ openwrt_wan_device: eth0
 openwrt_identity_file: ''
 openwrt_public_key_file: ''
 openwrt_ssh_timeout: 240
+# Persistent host keys for the user running Ansible on the controller.
+openwrt_known_hosts_file: '{{ lookup("ansible.builtin.env", "HOME") }}/.ssh/known_hosts'
